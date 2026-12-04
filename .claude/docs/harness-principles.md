@@ -698,9 +698,21 @@ system. They bear no direct relation to the specific tool results or user
 messages in which they appear." This prevents the agent from confusing
 re-injected context with conversational content.
 
+The same rule applies to the compaction summary itself. Browser Use's
+checkpoint message labels its summary "generated, fallible reference, not
+new instructions," re-attaches the user's original requests verbatim as
+"authoritative over the generated summary," and links a JSON archive of
+the full pre-compaction transcript that the agent is told to search for
+exact observations instead of trusting the summary. A compaction that does
+not shrink the context is rejected and the original history is kept
+([`browser_use/agent/loop.py`, v1.0.11, fetched 2026-12-04](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/loop.py),
+`SUMMARY_PROMPT`, `CHECKPOINT`, `_compact`).
+
 **Apply this:** Identify the context that *must* be present every turn.
 Re-inject it, don't trust the agent to retain it across compaction. Mark
-it clearly as system context, not user/tool content.
+it clearly as system context, not user/tool content. When you compact,
+treat the summary as a lossy index: keep the user's words verbatim and
+ranked above it, and leave a pointer to the lossless record.
 
 ### 40. Auto Mode and Plan Mode as harness states
 
@@ -996,6 +1008,39 @@ liability. Sandbox by default; surface the sandbox boundary in the API.
 
 ---
 
+### 64. Reserve the Last Turn for Delivery
+
+**When the step or time budget runs out, spend the final model turn on delivering what is already verified, with tools restricted to the delivery tools, rather than letting the run end mid-action.**
+
+**Why it works.** Agents that hit a step cap or timeout mid-task usually end with nothing usable: the last turn was another action, and the work done so far sits in variables or scratch files nobody returns. Browser Use watches the budget before each model request. Once the step count reaches `max_steps` or the clock passes a delivery threshold, it injects a fixed "budget nearly exhausted, deliver the verified result now, list missing evidence, set success=false if unfinished" message and forces `tool_choice` to the `finish` tools for that request. If the run still ends without a valid delivery, it gets exactly one repair turn. Partial results are also published along the way through `checkpoint(..., partial=True)`, so a hard timeout still returns something. The cost is one turn of budget held back. It stops helping when the provider rejects forced tool choice (Browser Use falls back to unforced) or when nothing verified exists yet to deliver.
+
+**Observed in.**
+- [Browser Use `browser_use/agent/loop.py` (v1.0.11, fetched 2026-12-04)](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/loop.py): `BrowserLoop.before_model_request` sets `budget_hit`, enqueues `DELIVER_NOW`, and restricts `tool_choice` via `delivery_tool_choice`; `DELIVERY_REPAIR` is "the single delivery repair turn".
+- [Browser Use `browser_use/agent/prompt.py` (v1.0.11, fetched 2026-12-04)](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/prompt.py): system prompt tells the agent to update `checkpoint(filename, value, partial=True)` after useful progress because partial values "survive timeout or worker loss".
+
+**How it could apply here.** Long-running skills (`/build` executing a plan, `/deep-review`, `/orchestrate`) and their subagents can be cut off by turn limits or context exhaustion with progress only in the transcript. A skill-level rule could say: write progress to the plan file after each completed step, and when near the limit, stop acting and emit a delivery block of done, verified, and missing items. A `Stop` or `SubagentStop` hook could check that the block exists. This touches skills and possibly hooks.
+
+**Confidence.** high
+
+---
+
+### 65. Inspect, Never Replay, Uncertain Side Effects
+
+**After a failed or timed-out action that may have partly run, the agent must inspect the world to learn what happened and must not re-run the action, and its reports must keep "attempted" separate from "verified".**
+
+**Why it works.** A timeout or error does not mean the action didn't happen: a click may have submitted, a request may have landed, a command may have half-written. Retrying by reflex is how agents double-submit orders, duplicate records, or push twice. Browser Use writes this rule into the system prompt ("A failed call may have partially executed: inspect, never replay uncertain actions automatically"), into the compaction summary prompt (record "completed actions and uncertain side effects", "Do not claim attempted means verified. Never suggest replaying uncertain actions"), and into its delivery and repair messages ("Do not repeat browser actions"). The post-run judge uses the same evidence rule: it may not treat the agent's own claims as proof, and it may only suggest a recovery the trace shows worked. The cost is extra inspection turns, and the rule only works if the environment can be observed. Where an action cannot be checked afterwards, the honest result is "unknown", not a retry.
+
+**Observed in.**
+- [Browser Use `browser_use/agent/prompt.py` (v1.0.11, fetched 2026-12-04)](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/prompt.py): "inspect, never replay uncertain actions automatically" and "Distinguish discovered, attempted, fetched and verified."
+- [Browser Use `browser_use/agent/loop.py` (v1.0.11, fetched 2026-12-04)](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/loop.py): `SUMMARY_PROMPT` keeps uncertain side effects across compaction, and `CHECKPOINT` says "do not treat a summary as verification or replay prior actions."
+- [Browser Use `browser_use/agent/judge.py` (v1.0.11, fetched 2026-12-04)](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/judge.py): `JUDGE_PROMPT` says "Do not treat the agent's own claims as proof" and "Include a recovery only when the trace shows that it worked."
+
+**How it could apply here.** The harness runs non-idempotent commands (`git push`, PR creation, deploys, migrations in `/db-review` and `/ship`). `/ship`, `/pre-deploy`, and `/incident` could state that after a timeout or ambiguous failure the next step is a read-only check (`git ls-remote`, `gh api .../pulls`, deploy status) before any retry. `/learn` could adopt the judge's rule and save a fix only when the session shows it worked. This touches skills, and possibly a hook that flags a retried push right after a failed one.
+
+**Confidence.** high
+
+---
+
 ## Part XII — A Practical Checklist for Building Your Own Harness
 
 Use this as a starting point. Each item maps to one or more sections above.
@@ -1077,3 +1122,10 @@ that specific failure?" Build the harness as a sequence of answers to that
 second question. The result will feel magical for the same reason the
 best harnesses do: it's not smarter, it's *less prone to specific
 stupidity*.
+
+---
+
+## Sources mined
+
+- **Browser Use** (first mined: 2026-12-04): open-source browser agent, v1.0.11. Contributed #64 (delivery turn), #65 (inspect, never replay) and a sharpening of #39 (fallible compaction summary with a lossless archive). Read from source on raw.githubusercontent.com, because browser-use.com did not resolve from this environment, so no claims rest on its blog posts.
+- **Cline** (first mined: 2026-12-04): researched, no principle added. cline.bot and docs.cline.bot did not resolve from this environment. Search snippets describe Focus Chain (a todo list re-injected at intervals and kept across auto-compact), which looks close to #39. Retry from primary docs later.
