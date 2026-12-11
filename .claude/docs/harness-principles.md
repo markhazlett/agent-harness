@@ -996,6 +996,22 @@ liability. Sandbox by default; surface the sandbox boundary in the API.
 
 ---
 
+### 64. Make Every Action Undoable, Then Loosen Approvals
+
+**Snapshot the workspace after every agent tool call into a store separate from the user's version control, and let the user roll back files and conversation independently, so that reversibility, not per-action approval, is the safety net.**
+
+**Why it works.** Per-action approval is slow, and users rubber-stamp it after the first few prompts. A cheap undo shifts the safety cost from before the action to after it: the agent can move fast and a bad stretch is thrown away. Cline commits the project state to a shadow Git repository after each tool use. That repository captures untracked files, never touches the user's real history, and persists across sessions. Restore has three modes: files only (keep what the conversation learned, retry the code), task only (keep the code, retry the prompt), or both. Separating them matters because code and conversation fail separately. The costs are storage and per-step commit latency on large repositories, which Cline warns about, and it only covers the local filesystem. A push, a sent message, or a migration on a remote database is not undone by a file snapshot, so those still need a gate before they run.
+
+**Observed in.**
+- [Cline docs, "Checkpoints" (`docs/core-workflows/checkpoints.mdx`, fetched 2026-12-11)](https://raw.githubusercontent.com/cline/cline/main/docs/core-workflows/checkpoints.mdx): shadow Git repo committed "after each tool use", the Restore Files / Restore Task Only / Restore Files & Task menu, and "Checkpoints make auto-approve practical."
+- [Cline docs, "Auto Compact" (`docs/features/auto-compact.mdx`, fetched 2026-12-11)](https://raw.githubusercontent.com/cline/cline/main/docs/features/auto-compact.mdx): checkpoints also roll back a lossy context summarization ("You never truly lose context since you can always roll back").
+
+**How it could apply here.** The harness gates risky work with hooks and confirmation prompts. It has worktree isolation (§37) but no per-step undo inside a session. A `PostToolUse` hook on `Edit`/`Write`/`Bash` could commit the tree to a shadow ref (for example `git stash create` stored under `refs/harness/checkpoints/`) without touching the branch, and a small command could list and restore those refs. That would let skills like `/build` use lighter approval prompts for local edits, while hooks keep gating actions that leave the machine. This touches hooks and commands.
+
+**Confidence.** high
+
+---
+
 ## Part XII — A Practical Checklist for Building Your Own Harness
 
 Use this as a starting point. Each item maps to one or more sections above.
@@ -1077,3 +1093,11 @@ that specific failure?" Build the harness as a sequence of answers to that
 second question. The result will feel magical for the same reason the
 best harnesses do: it's not smarter, it's *less prone to specific
 stupidity*.
+
+---
+
+## Sources mined
+
+- **Claude Code + superpowers** (first mined: 2026-05-11): the original basis for §§1–63, written from operating inside the harness.
+- **Cline** (first mined: 2026-12-11): shadow-Git checkpoints after every tool use, with separate rollback for files and conversation (§64). Its subagent model repeats §36, and its Focus Chain docs are no longer in the repo.
+- **OpenAI Codex CLI** (first mined: 2026-12-11): researched, no novel principle found. Its compaction (`codex-rs/core/src/compact.rs`) keeps recent user messages verbatim up to a 20k-token budget, re-injects fresh initial context, and frames the summary as a handoff from "another language model". This overlaps the compaction amendment to §39 proposed in PR #52.
