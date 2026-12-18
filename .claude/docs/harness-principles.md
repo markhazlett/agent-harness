@@ -996,6 +996,55 @@ liability. Sandbox by default; surface the sandbox boundary in the API.
 
 ---
 
+### 64. Reject the Edit That Makes Things Worse
+
+**Run a fast checker before and after every edit, and if the edit adds new errors, undo it in the same tool call and show the agent both versions.**
+
+**Why it works.** A broken edit that stays on disk costs more than the edit itself. The agent's next steps build on a file that no longer parses, and the cause gets buried under later errors. SWE-agent's `edit` tool runs flake8 on the file before the edit, applies the edit, and runs flake8 again. It shifts the line numbers of the old errors to match the edit, removes any that already existed, and reverts the file if anything new is left. The agent then sees the new errors, the edited window, and the original window, plus a note not to rerun the same command. Comparing against the old errors is what keeps the gate fair: a file that was already broken does not block every edit. The checker is kept to a small set of hard-error codes (undefined names, indentation, syntax), so style warnings never block an edit. Each edit costs two checker runs. The gate stops working when there is no fast checker for the language, or when it is set so strict that correct edits get rejected.
+
+**Observed in.**
+- [SWE-agent, `tools/windowed_edit_linting/bin/edit` (main, fetched 2026-12-18)](https://github.com/SWE-agent/SWE-agent/blob/main/tools/windowed_edit_linting/bin/edit): `pre_edit_lint` and `post_edit_lint` around `set_window_text`, then `wf.undo_edit()` and `exit(1)` when `format_flake8_output` returns new errors.
+- [SWE-agent, `tools/windowed/lib/flake8_utils.py` (main, fetched 2026-12-18)](https://github.com/SWE-agent/SWE-agent/blob/main/tools/windowed/lib/flake8_utils.py): `_update_previous_errors` moves the old errors to their post-edit line numbers so they can be removed. The default `LINT_COMMAND` is `flake8 --isolated --select=F821,F822,F831,E111,E112,E113,E999,E902`.
+- [SWE-agent, `docs/background/aci.md` (main, fetched 2026-12-18)](https://github.com/SWE-agent/SWE-agent/blob/main/docs/background/aci.md): the design write-up lists the lint guard as part of the agent-computer interface: "do not let the edit command go through if the code isn't syntactically correct."
+
+**How it could apply here.** `.claude/hooks/post-edit.sh` formats and lints asynchronously after `Edit`/`Write`, so a broken edit stays on disk and the agent may never see the result. A synchronous `PostToolUse` check could run a small hard-error linter (syntax only) before and after the edit, compare the two, and return a blocking message naming the new errors. Reverting inside a hook is riskier than SWE-agent's in-tool undo, so the first step would be to report the errors and stop there. This touches hooks (`.claude/hooks/`, `config.sh` for the per-language checker command).
+
+**Confidence.** high
+
+---
+
+### 65. Supersede Stale Views of the Same Resource
+
+**When the agent views the same file again, replace the earlier views in history with a one-line stub, and prune in batches so the cached prefix rarely changes.**
+
+**Why it works.** An agent editing a file looks at it again and again, and each look stays in context. The older copies are worse than wasted tokens, because they show content that has since changed, and the model can quote a stale line as if it were current. SWE-agent's `ClosedWindowHistoryProcessor` walks the history backwards, keeps only the latest window for each file, and replaces older ones with "Outdated window with N lines omitted". The stub tells the agent something was there and that it is out of date. The same module's `LastNObservations` replaces old tool output with "Old environment output: (N lines omitted)". It prunes in blocks (`polling`), so the history changes only every few turns rather than every turn. Its docstring warns that rewriting history "will break prompt caching" and that many current models have enough context not to need it. So prune by superseded resource first, by age second, and batch either kind so the cached prefix stays stable. This stops working when the agent needs to compare old and new versions of the same file. SWE-agent also never removes the first observation, which holds the task.
+
+**Observed in.**
+- [SWE-agent, `sweagent/agent/history_processors.py` (main, fetched 2026-12-18)](https://github.com/SWE-agent/SWE-agent/blob/main/sweagent/agent/history_processors.py): `ClosedWindowHistoryProcessor` stubs earlier windows per file. `LastNObservations` keeps between `n` and `n + polling` observations, can keep or drop output by tool tag (`keep_output`, `remove_output`), and says the original paper kept the last 5.
+
+**How it could apply here.** Claude Code owns compaction, so the harness can't rewrite history directly. It can stop creating stale copies. Skills that re-read the same file in a loop (`/build`, `/debug`, `/deep-review` stages) could say to re-read a narrow line range after an edit, not the whole file, and to treat any earlier full read as outdated. `.claude/hooks/pre-compact.sh` could list files read more than once so the compaction summary keeps only the latest state. This touches docs (Part VIII, §39) and those skills.
+
+**Confidence.** high (read from source. The per-resource stub is described in the module, not in a design write-up)
+
+---
+
+### 66. Ask Whether a Text-Only Turn Is Really a Stop
+
+**When the model ends a turn with no tool call, a cheap classifier reads that last message and decides whether the user or the model should speak next. If the model should, the harness sends "Please continue." itself, inside the turn budget.**
+
+**Why it works.** Most loops treat "no tool call" as "done". Models often end a turn with "Next, I will..." and then stop, which leaves the user to type "continue". Gemini CLI's `checkNextSpeaker` decides "model" without an LLM call when the last message is a tool result or empty filler. Otherwise it asks a utility model with three ordered rules: (1) a stated next action or a cut-off reply means the model continues, (2) a direct question to the user means the user, (3) anything else means the user. The answer is schema-constrained JSON with the reasoning first. If the check errors, nothing is continued. A continuation still counts against the turn limit, and the check is skipped when a hook has blocked the turn so it can't be used to get around the block. There is a cost: one extra model call per text-only turn, and false continues when the model really meant to stop. Gemini CLI now turns the check off by default (`skipNextSpeakerCheck ?? true`), which suggests the cost wasn't worth it for every turn. Use it where stopping early is expensive, such as unattended or long-running runs, not in chat.
+
+**Observed in.**
+- [Gemini CLI, `packages/core/src/utils/nextSpeakerChecker.ts` (main, fetched 2026-12-18)](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/nextSpeakerChecker.ts): `CHECK_PROMPT` with the three decision rules, the `RESPONSE_SCHEMA` enum `user|model`, the deterministic cases for a tool result or empty filler, and `null` on error.
+- [Gemini CLI, `packages/core/src/core/client.ts` (main, fetched 2026-12-18)](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/core/client.ts): runs only when there are no pending tool calls, no quota error, and no `skip_next_speaker` outcome. It recurses with `'Please continue.'` and `boundedTurns - 1` (`MAX_TURNS = 100`).
+- [Gemini CLI, `packages/core/src/config/config.ts` (main, fetched 2026-12-18)](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/config/config.ts): `this.skipNextSpeakerCheck = params.skipNextSpeakerCheck ?? true`, so the check is off by default.
+
+**How it could apply here.** `.claude/hooks/stop.sh` already runs on every stop. It runs tests and writes a handoff, and guards against recursion with `stop_hook_active`. For scheduled or unattended runs (routines, `/orchestrate`, `/build`), a `Stop` hook could look for an unfinished "next I will" in the last message and block the stop once with a short "continue" reason. That check could be a cheap pattern match or a small-model classifier. Interactive sessions would stay off, matching Gemini CLI's default. This touches hooks and the routines docs.
+
+**Confidence.** moderate (the mechanism is high-confidence from source, but turning it off by default suggests it pays off only in some settings)
+
+---
+
 ## Part XII — A Practical Checklist for Building Your Own Harness
 
 Use this as a starting point. Each item maps to one or more sections above.
@@ -1077,3 +1126,11 @@ that specific failure?" Build the harness as a sequence of answers to that
 second question. The result will feel magical for the same reason the
 best harnesses do: it's not smarter, it's *less prone to specific
 stupidity*.
+
+---
+
+## Sources mined
+
+- **SWE-agent** (first mined: 2026-12-18): contributed #64 (an edit gate that compares checker errors before and after, then reverts) and #65 (stubbing stale views of the same file, pruned in batches). Read from source and `docs/background/aci.md` on raw.githubusercontent.com, because swe-agent.com did not resolve from this environment. The search tool's "more than 100 files matched, narrow your search" refusal and its explicit empty-output message were also noted but not added, because they are too close to the agent-shaped output principle in open PR #50.
+- **Gemini CLI** (first mined: 2026-12-18): contributed #66 (next-speaker check on text-only turns). `loopDetectionService` was not mined, because it overlaps the stuck-detection principle in open PR #46.
+- **Goose (Block)** (first mined: 2026-12-18): researched, no principle added. Its lead/worker model switching (a strong model for the first `GOOSE_LEAD_TURNS`, then back to it after `GOOSE_LEAD_FAILURE_THRESHOLD` consecutive failures) appears only in search snippets. block.github.io did not resolve from this environment, and the snippets say the feature has since been removed. Retry from source later.
