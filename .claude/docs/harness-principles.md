@@ -996,7 +996,58 @@ liability. Sandbox by default; surface the sandbox boundary in the API.
 
 ---
 
-## Part XII — A Practical Checklist for Building Your Own Harness
+## Part XII — Field Research: Reusing What a Run Learned
+
+Principles mined from other harnesses. #64 and #66 decide when the output of
+one run is safe to reuse. #65 shows when a reused path has started to rot.
+
+### 64. Lint Learned Artifacts for This Run's Values
+
+**One-line claim.** Before saving anything an agent learned from one run, compare it mechanically against that run's own inputs and reject it if any of those inputs are baked in.
+
+**Why it works.** An agent that turns one success into a reusable script, selector or rule tends to copy that run's customer name, date or ID into it. The result passes on the run that produced it and breaks on the next one, so testing it against the original case proves nothing. The harness already knows the run's inputs, so a string match can catch the leak and the error can name the parameter to use instead. The cost is false positives on short or common values, so the check needs a length floor. It also misses values the agent reworded or abbreviated.
+
+**Observed in.**
+- [Skyvern `script_reviewer.py`, fetched 2026-12-25](https://github.com/Skyvern-AI/skyvern/blob/main/skyvern/services/script_reviewer.py): `_validate_no_hardcoded_values` searches the generated code's string literals for the current run's parameter values. A match goes back to the model as an error naming the right `context.parameters[...]` key. After three failed attempts no update is returned. `_validate_hardcoded_run_data` separately rejects literal dates in selectors and prompts.
+- [Skyvern v3 reviewer prompts, fetched 2026-12-25](https://github.com/Skyvern-AI/skyvern/blob/main/skyvern/services/script_reviewer_v3/prompts.py): a newer, opt-in reviewer is also told to compare parameter values across past runs, to see which strings vary.
+
+Skyvern has since stopped generating and repairing cached scripts on self-hosted servers ([changelog, week of 2026-12-21](https://github.com/Skyvern-AI/skyvern/blob/main/docs/changelog.mdx)). It gives no reason. This entry rests on the check, not on script caching being worth its upkeep.
+
+**How it could apply here.** `/learn` already runs `bin/learn --check-anti-list` over an entry's body before writing it. The same scanner could take the session's branch name, PR number, ticket ID and today's date, and flag any that appear in the `Rule` line. They are fine under `Examples / context`. `/write-skill` could run the same check on examples taken from a baseline run.
+
+**Confidence.** high
+
+### 65. Count the Rescue, Not Just the Success
+
+**One-line claim.** When a fallback, retry or self-repair saves a run, record the rescue as its own event and let the rescue rate mark the workflow as unhealthy, even if every run finished green.
+
+**Why it works.** Good recovery hides decay: the primary path can fail every time while the dashboard shows full success, at a higher cost and with a less predictable path. Logging each rescue separately turns that into a trend you can act on before the fallback fails too. A third outcome, "ran but could not be verified," keeps unproven rescues from counting as wins. The signal needs a minimum number of runs, or a single bad day looks like a pattern.
+
+**Observed in.**
+- [Skyvern `self_heal.py`, fetched 2026-12-25](https://github.com/Skyvern-AI/skyvern/blob/main/skyvern/schemas/self_heal.py): each repair is stored as completed, failed, unverified or skipped. `compute_workflow_reliability` looks at the last 20 runs and scores nothing below 10. It returns `action_needed` when 3 of the latest 10 runs, or 20% of the window, needed a repair, including repairs that worked.
+- [Skyvern `WorkflowReliabilityBadge.tsx`, fetched 2026-12-25](https://github.com/Skyvern-AI/skyvern/blob/main/skyvern-frontend/src/routes/workflows/WorkflowReliabilityBadge.tsx): that state appears as a "Needs a look" badge on the workflow.
+
+**How it could apply here.** The rescues in this repo are a test that passes on a second run, a `/build` step that needed a debugging detour, and a subagent that had to be dispatched again. `/ship` already says flaky tests are not green, but nothing counts them across sessions. A hook could append each rescue to a small log beside the one `failure-log.sh` writes, and `/harness-health` could report any skill or command above a threshold.
+
+**Confidence.** high
+
+### 66. Make a Result Repeat Before You Reuse It
+
+**One-line claim.** Do not let a cached or learned result stand in for fresh reasoning until independent runs have produced the same result a set number of times.
+
+**Why it works.** A single model output may be a lucky or unlucky sample, and saving it turns one sample into policy. Requiring N identical results filters out unstable answers without a separate judge, because agreement is the evidence. The cost is N full-price runs before any saving. Agreement also shows stability, not correctness: a model that is wrong the same way every time will pass. Keep the threshold adjustable per step, and send a failed replay back to full reasoning.
+
+**Observed in.**
+- [Stagehand v4 caching docs, fetched 2026-12-25](https://github.com/browserbase/stagehand/blob/main/packages/docs/v4/best-practices/caching.mdx): the threshold "controls how many times Browserbase must see an identical result before the cache starts serving it," set per project, instance or call. If a replayed selector no longer resolves, Stagehand falls back to full inference.
+- [Stagehand protocol `schemas.ts`, fetched 2026-12-25](https://github.com/browserbase/stagehand/blob/main/packages/protocol/schemas.ts): each result can report its `count`, its `threshold` and a `missReason`, so a caller can see how close an answer is to being trusted. The server that does the counting is closed source.
+
+**How it could apply here.** `/learn` in scan mode could save an inferred lesson as a candidate with a count, and promote it to the always-loaded index only when a later session reaches the same lesson. Explicit user corrections would skip the wait, because the user is the authority (§42). `/skill-baseline` could likewise add a rationalization to the table only after it shows up in more than one baseline run.
+
+**Confidence.** high
+
+---
+
+## Part XIII — A Practical Checklist for Building Your Own Harness
 
 Use this as a starting point. Each item maps to one or more sections above.
 
@@ -1077,3 +1128,10 @@ that specific failure?" Build the harness as a sequence of answers to that
 second question. The result will feel magical for the same reason the
 best harnesses do: it's not smarter, it's *less prone to specific
 stupidity*.
+
+---
+
+## Sources mined
+
+- **Skyvern** (first mined: 2026-12-25): open-source browser agent, v1.0.59. Contributed #64 (lint learned artifacts) and #65 (count the rescue). Read from source, because skyvern.com did not resolve from this environment. Not added: its rule that a repair agent must read its own past failed fixes, which is close to #34's attempt counter.
+- **Stagehand (Browserbase)** (first mined: 2026-12-25): open-source browser automation SDK, v4.5.0. Contributed #66 (repeat before reuse). Read from the docs and source in its repository, because docs.stagehand.dev and browserbase.com were blocked. The cache server is closed, so #66 rests on the documented behavior and the public protocol.
