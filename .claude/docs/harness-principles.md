@@ -996,7 +996,60 @@ liability. Sandbox by default; surface the sandbox boundary in the API.
 
 ---
 
-## Part XII — A Practical Checklist for Building Your Own Harness
+## Part XII — Field Research: Guarding What Crosses a Boundary
+
+Principles mined from other harnesses. Each puts a check at the point where
+one agent's output becomes something another agent, or a later session, trusts.
+
+### 64. Quarantine the Reader, Type Its Output
+
+**One-line claim.** Let only a powerless worker open untrusted documents, and let its findings leave only as JSON whose fields are too narrow to carry an instruction.
+
+**Why it works.** An injected instruction needs two things: a model that reads it and a tool that can act on it. Splitting the work so that no agent has both means a hijacked reader can lie, but it can't write files or call a connector. The typed output closes the second route, where the reader repeats the payload to an agent that does have tools. Enums, number types, length caps and character patterns do that job better than telling the model to ignore instructions. The cost is nuance, because anything the schema has no field for is lost. It weakens wherever a field has to hold prose: a 200-character name field that allows spaces still fits a sentence. It also does nothing about false data that is well formed, so a separate worker should check the claims against a trusted source.
+
+**Observed in.**
+- [Anthropic Financial Services, GL Reconciler README, fetched 2027-01-01](https://github.com/anthropics/financial-services/blob/main/managed-agent-cookbooks/gl-reconciler/README.md): the `reader` opens outside statements with `Read` and `Grep` only and no connectors. The orchestrator has read-only ledger access and no write tool. The `resolver` is the only worker with `Write`, and it never opens an outside file. A `critic` re-checks each finding against the internal ledgers.
+- [`reader.yaml`, fetched 2027-01-01](https://github.com/anthropics/financial-services/blob/main/managed-agent-cookbooks/gl-reconciler/subagents/reader.yaml): causes are an enum, balances are numbers, and strings are capped and pattern-restricted "so injected instructions cannot survive intact."
+- [`orchestrate.py`, fetched 2027-01-01](https://github.com/anthropics/financial-services/blob/main/scripts/orchestrate.py): handoffs between agents are parsed out of output text, so a document could forge one. The script allowlists targets and validates payloads, and its header recommends a dedicated tool call or typed event that quoted text can't produce.
+
+The schema only helps if something runs it. In this repo the API does not enforce it, the deploy script strips it from the request, and `validate.py` is a standalone command the adopter has to call between the two agents.
+
+**How it could apply here.** `/deep-review` investigators read diffs that may come from outside contributors. Their frontmatter blocks the edit tools but not `Bash`, and their findings reach later stages as free text. An agent definition for outside PRs could drop `Bash`, and a `bin/` validator could check each finding block (known `kind`, boolean `blocking`, a path that exists in the diff, capped text) before triage sees it. This sharpens #49, which isolates execution but not what the analysis says afterwards.
+
+**Confidence.** high
+
+### 65. Enforce the Memory Budget at the Write
+
+**One-line claim.** Put hard size limits on always-loaded memory in a check that rejects the write, and keep the limits in a file the agent is not allowed to change.
+
+**Why it works.** Each memory an agent adds looks worth keeping, so "keep it lean" loses one reasonable entry at a time. A rejected write forces the trade-off while the agent still has the context to decide what to move or cut. Trimming at load time does the opposite: it drops content silently, and nobody chose what went. Two details make the gate workable. It blocks only problems the current write touches and warns about older ones, so an already oversized store doesn't freeze. It also says how to fix the problem and that raising the limit needs the user, because raising it is the easiest way out. A size limit says nothing about quality, and an agent under pressure may compress an entry until it is useless.
+
+**Observed in.**
+- [Letta Code `memory-constraints.ts` (shared rules), v0.34.140, fetched 2027-01-01](https://github.com/letta-ai/letta-code/blob/main/src/memory-constraints.ts): memory is a git repo. Defaults are 65,536 characters for all core memory, 20,000 per file, and a folder depth of 2. `readOnlyFiles` can lock chosen files completely.
+- [Letta Code `agent/memory-constraints.ts` (commit check), fetched 2027-01-01](https://github.com/letta-ai/letta-code/blob/main/src/agent/memory-constraints.ts): a pre-commit validator rejects violations in changed files and lists the rest as warnings. A change to the limits file fails with "protected and requires human approval to change." The override is an environment variable, so an agent with a shell could probably set it. The code comments mention matching validation on the server at push time, which is the stronger place for it.
+
+**How it could apply here.** `bin/learn` adds a line to the `## Learnings` index in `CLAUDE.md` on every save, and nothing limits the length of a line or of the section. `/learn` asks for summaries under 100 characters, but only in prose. The script could refuse an over-long summary or a full index and tell the agent to merge or retire an entry first. The limit could live in `hooks/config.sh`, which `protected-files.sh` already blocks agents from editing. This gives #21's "the scan layer must stay tiny" something to enforce it.
+
+**Confidence.** high
+
+### 66. Move the Bookmark Only When the Result Lands
+
+**One-line claim.** When a background agent works through a backlog, mark its input as processed only after its output has been merged, not when the agent says it is done.
+
+**Why it works.** A background agent can finish cleanly and still produce nothing durable: it forgot to commit, its branch conflicted, or the target was dirty. If the bookmark moves when the agent exits, that input is skipped forever and no error appears. Tying it to the merge turns every such failure into a retry. "Looked and found nothing" has to count as success, or quiet input is reprocessed endlessly. The cost is repeated work, so the job must tolerate seeing the same input twice, and retries need a growing delay so that a lasting conflict doesn't burn tokens.
+
+**Observed in.**
+- [Letta Code `AGENTS.md`, "Reflection Worktree", fetched 2027-01-01](https://github.com/letta-ai/letta-code/blob/main/AGENTS.md): a background agent turns past conversations into memory edits inside its own git worktree. The harness, not the agent, owns the merge, and the transcript is "marked consumed only when memory lands on main."
+- [`memory-worktree.ts`, fetched 2027-01-01](https://github.com/letta-ai/letta-code/blob/main/src/agent/memory-worktree.ts): `reflectionIntegrationConsumesTranscript` returns true only for `merged` or `no_changes`. Uncommitted edits, a dirty parent and conflicts all leave the transcript to be retried.
+- [`reflection-retry.ts`, fetched 2027-01-01](https://github.com/letta-ai/letta-code/blob/main/src/cli/helpers/reflection-retry.ts): automatic retries wait one minute, doubling up to 30, and the user is told about each kind of failure once rather than on every attempt.
+
+**How it could apply here.** A scheduled version of `/learn` that reads past sessions would need this rule: advance its position only when the learning is on `main`. The `## Sources mined` list below already works this way, because the entry and the principle merge together. It also shows the gap: while a PR waits for review, `main` still says the source is unread, so a scheduled job should check open PRs as well as the list.
+
+**Confidence.** high
+
+---
+
+## Part XIII — A Practical Checklist for Building Your Own Harness
 
 Use this as a starting point. Each item maps to one or more sections above.
 
@@ -1077,3 +1130,10 @@ that specific failure?" Build the harness as a sequence of answers to that
 second question. The result will feel magical for the same reason the
 best harnesses do: it's not smarter, it's *less prone to specific
 stupidity*.
+
+---
+
+## Sources mined
+
+- **Anthropic Financial Services agents** (first mined: 2027-01-01): open-source vertical agents (ledger reconciliation, KYC screening, pitch books and others). Contributed #64 (quarantine the reader). Not added: its rule that a skill "scores and routes" but never approves, which is close to #32.
+- **Letta Code** (first mined: 2027-01-01): open-source coding agent with git-backed memory, v0.34.140. Contributed #65 (memory budget) and #66 (bookmark on landing). Read from source, because letta.com is blocked by this environment's network settings. Not added: its filters for what a reflection may save, which overlap #20.
